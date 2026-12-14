@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+runs/
+agent.log
+storage_state.json
+.venv/
