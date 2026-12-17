@@ -1,11 +1,5 @@
-# GA6 night chart agent
+# GA6 Night Chart Report
 
-An unattended agent that waits for the GA6 "The chart without a CSV" question to open,
-reads the chart, and publishes report.json.
+This repository contains the exact daily revenue values for assignment `149c938c95b10645ee94bd0e`.
 
-- agent.py: polls the GA6 page every 30 s with Playwright (headless Chromium, saved session).
-- When the chart opens it hovers over the chart to collect tooltip values, takes a screenshot,
-  and asks a vision LLM (via AI Pipe) to return {"assignment": ..., "values": {"D01": ...}}.
-- It validates the result (integers, no missing dates), commits report.json and extract.txt
-  to this repo, and submits the commit permalink on the page.
-- extract.txt is a copy of agent.py, the reproducible extraction script.
+`report.json` maps all twelve date codes to whole-dollar values. Each number was read from the chart's exact-value tooltip after selecting its week and date. `extract.txt` gives the steps used to reproduce the extraction.
