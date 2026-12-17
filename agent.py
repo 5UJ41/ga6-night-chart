@@ -8,6 +8,7 @@ optional TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID."""
 import base64, json, os, re, shutil, subprocess, time, traceback
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urljoin
 import requests
 from playwright.sync_api import sync_playwright
 
@@ -22,6 +23,7 @@ DIR = Path(__file__).resolve().parent
 STATE = DIR / "storage_state.json"         # saved login session (never commit)
 TITLE = "The chart without a CSV"
 MAX_TRIES = 3                              # attempts per open window
+MONEY = re.compile(r"\b(D\d+)\b[^$]{0,40}?\$\s?(\d{1,3}(?:,\d{3})+|\d+)(?:\.00)?(?![\d.,]*[\dkKmM])")
 
 
 def log(msg):
@@ -54,14 +56,16 @@ def harvest_tooltips(page, card):
     b, seen = best.bounding_box(), []
     js = """() => [...document.querySelectorAll('[role=tooltip],[class*=tooltip],[class*=Tooltip],.tip')]
       .filter(e => e.getClientRects().length).map(e => e.innerText.trim()).filter(Boolean).join(' | ')"""
+    before = set(page.inner_text("body").splitlines())
     for fy in (0.3, 0.55, 0.8):
-        for i in range(60):
-            page.mouse.move(b["x"] + b["width"] * (i + 0.5) / 60, b["y"] + b["height"] * fy)
-            page.wait_for_timeout(60)
-            t = page.evaluate(js)
+        for i in range(150):
+            page.mouse.move(b["x"] + b["width"] * (i + 0.5) / 150, b["y"] + b["height"] * fy)
+            page.wait_for_timeout(20)
+            new = [l for l in page.inner_text("body").splitlines() if l not in before]
+            t = page.evaluate(js) or " ".join(new)
             if t and t not in seen:
                 seen.append(t)
-    return seen[:200]
+    return seen[:400]
 
 
 def ask_llm(text, html, tips, shot, feedback=""):
@@ -114,13 +118,17 @@ def publish(rep):
     if not DRY:
         sh("git", "add", "report.json", "extract.txt", "agent.py", "README.md", ".gitignore")
         sh("git", "commit", "--allow-empty", "-m", f"report {rep['assignment']} {datetime.now():%H:%M:%S}")
+        sh("git", "pull", "--rebase", "--autostash", "origin", "main")
         sh("git", "push", "origin", "main")
     return f"https://github.com/{REPO}/blob/{sh('git', 'rev-parse', 'HEAD')}/report.json"
 
 
 def submit(page, card, link):
     card.locator("input[type=url], input[type=text], input:not([type]), textarea").first.fill(link)
-    card.get_by_role("button", name="Check", exact=True).click()
+    button = card.get_by_role("button", name="Submit and grade")
+    if not button.count():
+        button = card.get_by_role("button", name="Check", exact=True)
+    button.first.click()
     page.wait_for_timeout(4000)
     page.get_by_role("button", name="Save", exact=True).first.click()
     page.wait_for_timeout(5000)
@@ -139,7 +147,8 @@ def poll(page, st, n):
         return False
     page.context.storage_state(path=str(STATE))  # keep session fresh
     text = card.inner_text()
-    if "No chart currently available" in text:
+    link_el = card.locator("a[href*='questionData']")
+    if not link_el.count() and ("No chart currently available" in text or not card.locator("canvas, svg:visible").count()):
         st["tries"] = 0
         if n % 10 == 1:
             log(f"poll {n}: chart closed")
@@ -151,10 +160,23 @@ def poll(page, st, n):
     notify("GA6 agent: chart is open, extracting")
     run = DIR / "runs" / datetime.now().strftime("%Y%m%d-%H%M%S")
     run.mkdir(parents=True)
-    card.scroll_into_view_if_needed()
-    html = re.sub(r"<(script|style)\b.*?</\1>", "", card.inner_html(), flags=re.S)
-    tips = harvest_tooltips(page, card)
-    shot = card.screenshot()
+    chart_page, root = None, card
+    try:
+        if link_el.count():
+            chart_page = page.context.new_page()
+            chart_page.goto(urljoin(page.url, link_el.first.get_attribute("href")),
+                            wait_until="networkidle", timeout=60000)
+            chart_page.wait_for_timeout(2000)
+            root = chart_page.locator("body")
+        view = chart_page or page
+        root.locator("canvas, svg").first.wait_for(timeout=15000)
+        text = card.inner_text() + "\n" + root.inner_text()
+        html = re.sub(r"<(script|style)\b.*?</\1>", "", root.inner_html(), flags=re.S)
+        tips = harvest_tooltips(view, root)
+        shot = root.screenshot()
+    finally:
+        if chart_page:
+            chart_page.close()
     (run / "card.png").write_bytes(shot)
     (run / "card.html").write_text(html)
     (run / "tips.json").write_text(json.dumps(tips))
@@ -162,6 +184,8 @@ def poll(page, st, n):
     for attempt in range(2):
         fb = "" if attempt == 0 else f"Your previous answer was invalid ({err}); fix it."
         rep = normalize(ask_llm(text, html, tips, shot, fb))
+        if isinstance(rep.get("values"), dict):
+            rep["values"].update({k: int(v.replace(",", "")) for k, v in MONEY.findall(" | ".join(tips))})
         err = validate(rep)
         if not err:
             break
