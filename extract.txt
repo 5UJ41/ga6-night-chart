@@ -8,6 +8,7 @@ optional TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID."""
 import base64, json, os, re, shutil, subprocess, time, traceback
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urljoin
 import requests
 from playwright.sync_api import sync_playwright
 
@@ -22,6 +23,7 @@ DIR = Path(__file__).resolve().parent
 STATE = DIR / "storage_state.json"         # saved login session (never commit)
 TITLE = "The chart without a CSV"
 MAX_TRIES = 3                              # attempts per open window
+MONEY = re.compile(r"\b(D\d+)\b[^$]{0,40}?\$\s?(\d{1,3}(?:,\d{3})+|\d+)(?:\.00)?(?![\d.,]*[\dkKmM])")
 
 
 def log(msg):
@@ -48,20 +50,21 @@ def harvest_tooltips(page, card):
         b = e.bounding_box()
         if b and b["width"] > 200 and b["height"] > 100 and b["width"] * b["height"] > area:
             best, area = e, b["width"] * b["height"]
-    if not best:
-        return []
+    best = best or card
     best.scroll_into_view_if_needed()
     b, seen = best.bounding_box(), []
     js = """() => [...document.querySelectorAll('[role=tooltip],[class*=tooltip],[class*=Tooltip],.tip')]
       .filter(e => e.getClientRects().length).map(e => e.innerText.trim()).filter(Boolean).join(' | ')"""
-    for fy in (0.3, 0.55, 0.8):
-        for i in range(60):
-            page.mouse.move(b["x"] + b["width"] * (i + 0.5) / 60, b["y"] + b["height"] * fy)
-            page.wait_for_timeout(60)
-            t = page.evaluate(js)
+    before = set(page.inner_text("body").splitlines())
+    for fy in (0.1, 0.2, 0.3, 0.4, 0.55, 0.7, 0.8, 0.9, 0.97):
+        for i in range(150):
+            page.mouse.move(b["x"] + b["width"] * (i + 0.5) / 150, b["y"] + b["height"] * fy)
+            page.wait_for_timeout(20)
+            new = [l for l in page.inner_text("body").splitlines() if l not in before]
+            t = page.evaluate(js) or " ".join(new)
             if t and t not in seen:
                 seen.append(t)
-    return seen[:200]
+    return seen[:400]
 
 
 def ask_llm(text, html, tips, shot, feedback=""):
@@ -112,15 +115,19 @@ def publish(rep):
     (DIR / "report.json").write_text(json.dumps(rep, indent=1) + "\n")
     shutil.copy(DIR / "agent.py", DIR / "extract.txt")
     if not DRY:
-        sh("git", "add", "report.json", "extract.txt", "agent.py", "README.md", ".gitignore")
+        sh("git", "add", "report.json", "extract.txt", "README.md", ".gitignore")
         sh("git", "commit", "--allow-empty", "-m", f"report {rep['assignment']} {datetime.now():%H:%M:%S}")
+        sh("git", "pull", "--rebase", "--autostash", "origin", "main")
         sh("git", "push", "origin", "main")
     return f"https://github.com/{REPO}/blob/{sh('git', 'rev-parse', 'HEAD')}/report.json"
 
 
 def submit(page, card, link):
     card.locator("input[type=url], input[type=text], input:not([type]), textarea").first.fill(link)
-    card.get_by_role("button", name="Check", exact=True).click()
+    button = card.get_by_role("button", name="Submit and grade")
+    if not button.count():
+        button = card.get_by_role("button", name="Check", exact=True)
+    button.first.click()
     page.wait_for_timeout(4000)
     page.get_by_role("button", name="Save", exact=True).first.click()
     page.wait_for_timeout(5000)
@@ -129,8 +136,8 @@ def submit(page, card, link):
 
 
 def poll(page, st, n):
-    page.goto(URL, wait_until="networkidle", timeout=60000)
-    page.wait_for_timeout(1500)
+    page.goto(URL, wait_until="commit", timeout=30000)
+    page.wait_for_timeout(5000)
     card = page.locator(".card", has_text=TITLE).first
     if not card.count():
         log(f"question card not found - signed out? title={page.title()!r}")
@@ -139,22 +146,46 @@ def poll(page, st, n):
         return False
     page.context.storage_state(path=str(STATE))  # keep session fresh
     text = card.inner_text()
-    if "No chart currently available" in text:
+    link_el = card.locator("a[href*='questionData']")
+    if "No chart currently available" in text or (not link_el.count() and not card.locator("canvas, svg:visible").count()):
         st["tries"] = 0
+        st["limit_logged"] = False
         if n % 10 == 1:
             log(f"poll {n}: chart closed")
         return False
     if st["tries"] >= MAX_TRIES:
+        if not st.get("limit_logged"):
+            log(f"extraction retry limit ({MAX_TRIES}) reached; continuing to watch")
+            notify(f"GA6 agent: extraction retry limit ({MAX_TRIES}) reached")
+            st["limit_logged"] = True
         return False
-    st["tries"] += 1
-    log("CHART OPEN - extracting")
-    notify("GA6 agent: chart is open, extracting")
     run = DIR / "runs" / datetime.now().strftime("%Y%m%d-%H%M%S")
     run.mkdir(parents=True)
-    card.scroll_into_view_if_needed()
-    html = re.sub(r"<(script|style)\b.*?</\1>", "", card.inner_html(), flags=re.S)
-    tips = harvest_tooltips(page, card)
-    shot = card.screenshot()
+    chart_page, root = None, card
+    try:
+        if link_el.count():
+            chart_page = page.context.new_page()
+            chart_page.goto(urljoin(page.url, link_el.first.get_attribute("href")),
+                            wait_until="commit", timeout=30000)
+            chart_page.wait_for_timeout(2000)
+            root = chart_page.locator("body")
+        view = chart_page or page
+        view.wait_for_timeout(8000)
+        if not root.locator("canvas, svg").count():
+            log("chart route did not render a canvas or SVG; retrying later")
+            return False
+        st["tries"] += 1
+        log(f"chart rendered; extraction attempt {st['tries']}/{MAX_TRIES}")
+        if st["tries"] == 1:
+            notify("GA6 agent: chart rendered, extracting")
+        text = card.inner_text() + "\n" + root.inner_text()
+        html = re.sub(r"<(script|style)\b.*?</\1>", "", root.inner_html(), flags=re.S)
+        tips = harvest_tooltips(view, root)
+        shot = root.screenshot()
+        tips += root.evaluate("e => [...e.querySelectorAll('*')].flatMap(x => [...x.attributes].filter(a => /^(data-|aria-label|title)/.test(a.name)).map(a => a.name + '=' + a.value)).slice(0, 400)")
+    finally:
+        if chart_page:
+            chart_page.close()
     (run / "card.png").write_bytes(shot)
     (run / "card.html").write_text(html)
     (run / "tips.json").write_text(json.dumps(tips))
@@ -162,6 +193,8 @@ def poll(page, st, n):
     for attempt in range(2):
         fb = "" if attempt == 0 else f"Your previous answer was invalid ({err}); fix it."
         rep = normalize(ask_llm(text, html, tips, shot, fb))
+        if isinstance(rep.get("values"), dict):
+            rep["values"].update({k: int(v.replace(",", "")) for k, v in MONEY.findall(" | ".join(tips))})
         err = validate(rep)
         if not err:
             break
@@ -183,7 +216,7 @@ def main():
     gi = DIR / ".gitignore"
     have = gi.read_text() if gi.exists() else ""
     gi.write_text(have + "".join(f"{x}\n" for x in ("runs/", "agent.log", "storage_state.json", ".env", ".venv/") if x not in have))
-    st, n = {"tries": 0}, 0
+    st, n = {"tries": 0, "limit_logged": False}, 0
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=not HEADFUL)
         ctx = browser.new_context(viewport={"width": 1400, "height": 1000},
@@ -191,6 +224,7 @@ def main():
         page = ctx.new_page()
         log(f"agent started; url={URL}; dry_run={DRY}; session={'yes' if STATE.exists() else 'no'}")
         while True:
+            cycle_started = time.monotonic()
             n += 1
             try:
                 if poll(page, st, n):
@@ -198,7 +232,7 @@ def main():
                     return
             except Exception:
                 log("ERROR " + traceback.format_exc()[-600:])
-            time.sleep(POLL)
+            time.sleep(max(0, POLL - (time.monotonic() - cycle_started)))
 
 
 if __name__ == "__main__":
